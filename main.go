@@ -59,9 +59,10 @@ const (
 	appID         = "macdrop"
 	fnID          = "download-file"
 	eventName     = "tg/file.received"
-	pingEvent     = "macdrop/ping" // health check: proves Inngest still runs our functions
-	defParallel   = 2              // simultaneous downloads (Inngest function concurrency)
-	defMaxRetries = 8              // per step; each retry re-calls getFile, which resumes the partial file
+	pingEvent     = "macdrop/ping"   // health check: proves Inngest still runs our functions
+	defParallel   = 2                // simultaneous downloads (Inngest function concurrency)
+	defMaxRetries = 8                // per step; each retry re-calls getFile, which resumes the partial file
+	stuckAfter    = 15 * time.Minute // a file queued this long while nothing downloads means the queue is stuck
 )
 
 var (
@@ -101,7 +102,37 @@ var (
 	waiting     = map[int]string{} // queued, not started
 	downloading = map[int]string{} // by message_id
 	doneCount   int
+	queued      = map[int]queuedJob{} // by message_id, for the stuck-queue warning
 )
+
+type queuedJob struct {
+	m      *message
+	a      *media
+	status int
+	since  time.Time
+}
+
+// stuck moves the files queued longer than stuckAfter while nothing downloads to the failed list
+// (so /retry works on them) and returns them, each once. The caller holds mu.
+func stuck(now time.Time) []queuedJob {
+	if len(downloading) > 0 {
+		return nil
+	}
+	var out []queuedJob
+	for id, q := range queued {
+		if now.Sub(q.since) > stuckAfter {
+			out = append(out, q)
+			delete(queued, id)
+			delete(waiting, id)
+			failed[id] = job{q.m, q.a}
+			origin[q.status] = q.m
+		}
+	}
+	if len(out) > 0 {
+		persist()
+	}
+	return out
+}
 
 const stateFile = "failed.json"
 
@@ -241,6 +272,23 @@ func fileName(a *media) string {
 	return a.FileName
 }
 
+// sniffExt guesses a file's extension from its first bytes, or returns "" when the type is unknown.
+func sniffExt(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b := make([]byte, 512)
+	n, _ := f.Read(b)
+	return map[string]string{
+		"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+		"video/mp4": ".mp4", "video/webm": ".webm", "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "application/ogg": ".ogg",
+		"application/pdf": ".pdf", "application/zip": ".zip", "application/x-rar-compressed": ".rar",
+		"application/x-gzip": ".gz",
+	}[http.DetectContentType(b[:n])]
+}
+
 func attachment(m *message) *media {
 	for _, a := range []*media{m.Document, m.Video, m.Audio, m.Voice, m.Animation, m.VideoNote} {
 		if a != nil {
@@ -298,6 +346,7 @@ func enqueue(m *message, a *media, id string) {
 	}
 	mu.Lock()
 	waiting[m.MessageID] = fileName(a)
+	queued[m.MessageID] = queuedJob{m, a, status, time.Now()}
 	mu.Unlock()
 	log.Printf("queued msg=%d name=%q size=%d", m.MessageID, a.FileName, a.FileSize)
 }
@@ -325,6 +374,7 @@ func fetch(e fileEvent) (string, error) {
 	active++
 	expected += a.FileSize
 	delete(waiting, m.MessageID)
+	delete(queued, m.MessageID)
 	downloading[m.MessageID] = fileName(a)
 	mu.Unlock()
 	done := make(chan struct{})
@@ -436,7 +486,10 @@ func finish(e fileEvent, src string) (string, error) {
 	m, a := e.M, e.A
 	name := safeName(filepath.Base(fileName(a)))
 	if filepath.Ext(name) == "" {
-		name += filepath.Ext(src) // photos have no name; the server's path carries the real extension (.jpg)
+		name += filepath.Ext(src) // photos have no name; the server's path may carry the real extension (.jpg)
+	}
+	if filepath.Ext(name) == "" {
+		name += sniffExt(src) // the server's path had none either: tell the type from the content
 	}
 	path := filepath.Join(dest, fmt.Sprintf("%d_%s", m.MessageID, name)) // id prefix avoids overwrites
 	if err := os.MkdirAll(dest, 0o755); err != nil {
@@ -658,6 +711,23 @@ func main() {
 			}
 			if idle := time.Since(time.Unix(0, lastPong.Load())); idle > 5*time.Minute {
 				log.Fatalf("no health ping handled for %s, exiting to restart", idle.Round(time.Second))
+			}
+		}
+	}()
+	// Inngest can keep runs queued forever (e.g. concurrency slots leaked by a restart mid-step) while
+	// the health ping still passes. Tell the user instead of leaving files silently "queued".
+	go func() {
+		for range time.Tick(time.Minute) {
+			mu.Lock()
+			s := stuck(time.Now())
+			mu.Unlock()
+			for _, q := range s {
+				log.Printf("STUCK msg=%d queued for over %s", q.m.MessageID, stuckAfter)
+				edit(q.m.Chat.ID, q.status, fmt.Sprintf("⚠️ %s\n%s · still queued after %s and nothing is downloading: the queue looks stuck.\n\n↩️ Reply /retry to this message to queue it again. If it stays stuck, restart Inngest (docker compose restart inngest macdrop).",
+					fileName(q.a), human(q.a.FileSize), dur(stuckAfter)))
+			}
+			if len(s) > 0 { // an edit doesn't notify the phone; a new message does
+				reply(s[0].m.Chat.ID, fmt.Sprintf("⚠️ %d file(s) stuck in the download queue for over %s. Reply /retry to retry them.", len(s), dur(stuckAfter)))
 			}
 		}
 	}()

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMove(t *testing.T) {
@@ -74,5 +75,56 @@ func TestAlreadyHave(t *testing.T) {
 		if _, ok := alreadyHave(&media{UniqueID: id}); ok {
 			t.Errorf("%q should not count as downloaded", id)
 		}
+	}
+}
+
+func TestStuck(t *testing.T) {
+	t.Chdir(t.TempDir()) // stuck persists failed.json
+	now := time.Now()
+	old, fresh := &message{MessageID: 1}, &message{MessageID: 2}
+	mu.Lock()
+	defer mu.Unlock()
+	failed, origin = map[int]job{}, map[int]*message{}
+	waiting = map[int]string{1: "old", 2: "fresh"}
+	queued = map[int]queuedJob{
+		1: {old, &media{}, 101, now.Add(-stuckAfter - time.Minute)},
+		2: {fresh, &media{}, 102, now},
+	}
+	downloading = map[int]string{3: "busy"}
+	if s := stuck(now); s != nil {
+		t.Fatalf("a download is running, want no stuck files, got %d", len(s))
+	}
+	downloading = map[int]string{}
+	if s := stuck(now); len(s) != 1 || s[0].m != old {
+		t.Fatalf("want only the old file stuck, got %+v", s)
+	}
+	if _, ok := failed[1]; !ok || origin[101] != old {
+		t.Error("stuck file should be on the failed list with its status message, for /retry")
+	}
+	if _, ok := waiting[1]; ok {
+		t.Error("stuck file still counted as waiting")
+	}
+	if s := stuck(now); len(s) != 0 {
+		t.Errorf("stuck file reported twice")
+	}
+}
+
+func TestSniffExt(t *testing.T) {
+	d := t.TempDir()
+	for name, c := range map[string]struct{ data, want string }{
+		"jpg":     {"\xff\xd8\xff\xe0\x00\x10JFIF\x00", ".jpg"},
+		"png":     {"\x89PNG\x0d\x0a\x1a\x0a", ".png"},
+		"zip":     {"PK\x03\x04", ".zip"},
+		"rar":     {"Rar!\x1a\x07\x00", ".rar"},
+		"unknown": {"hello", ""},
+	} {
+		p := filepath.Join(d, name)
+		os.WriteFile(p, []byte(c.data), 0o600)
+		if got := sniffExt(p); got != c.want {
+			t.Errorf("%s: sniffExt = %q, want %q", name, got, c.want)
+		}
+	}
+	if got := sniffExt(filepath.Join(d, "missing")); got != "" {
+		t.Errorf("missing file: got %q", got)
 	}
 }
