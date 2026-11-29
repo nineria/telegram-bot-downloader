@@ -108,3 +108,23 @@ func TestStuck(t *testing.T) {
 		t.Errorf("stuck file reported twice")
 	}
 }
+
+func TestSniffExt(t *testing.T) {
+	d := t.TempDir()
+	for name, c := range map[string]struct{ data, want string }{
+		"jpg":     {"\xff\xd8\xff\xe0\x00\x10JFIF\x00", ".jpg"},
+		"png":     {"\x89PNG\x0d\x0a\x1a\x0a", ".png"},
+		"zip":     {"PK\x03\x04", ".zip"},
+		"rar":     {"Rar!\x1a\x07\x00", ".rar"},
+		"unknown": {"hello", ""},
+	} {
+		p := filepath.Join(d, name)
+		os.WriteFile(p, []byte(c.data), 0o600)
+		if got := sniffExt(p); got != c.want {
+			t.Errorf("%s: sniffExt = %q, want %q", name, got, c.want)
+		}
+	}
+	if got := sniffExt(filepath.Join(d, "missing")); got != "" {
+		t.Errorf("missing file: got %q", got)
+	}
+}

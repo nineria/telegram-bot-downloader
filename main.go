@@ -272,6 +272,23 @@ func fileName(a *media) string {
 	return a.FileName
 }
 
+// sniffExt guesses a file's extension from its first bytes, or returns "" when the type is unknown.
+func sniffExt(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b := make([]byte, 512)
+	n, _ := f.Read(b)
+	return map[string]string{
+		"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+		"video/mp4": ".mp4", "video/webm": ".webm", "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "application/ogg": ".ogg",
+		"application/pdf": ".pdf", "application/zip": ".zip", "application/x-rar-compressed": ".rar",
+		"application/x-gzip": ".gz",
+	}[http.DetectContentType(b[:n])]
+}
+
 func attachment(m *message) *media {
 	for _, a := range []*media{m.Document, m.Video, m.Audio, m.Voice, m.Animation, m.VideoNote} {
 		if a != nil {
@@ -469,7 +486,10 @@ func finish(e fileEvent, src string) (string, error) {
 	m, a := e.M, e.A
 	name := safeName(filepath.Base(fileName(a)))
 	if filepath.Ext(name) == "" {
-		name += filepath.Ext(src) // photos have no name; the server's path carries the real extension (.jpg)
+		name += filepath.Ext(src) // photos have no name; the server's path may carry the real extension (.jpg)
+	}
+	if filepath.Ext(name) == "" {
+		name += sniffExt(src) // the server's path had none either: tell the type from the content
 	}
 	path := filepath.Join(dest, fmt.Sprintf("%d_%s", m.MessageID, name)) // id prefix avoids overwrites
 	if err := os.MkdirAll(dest, 0o755); err != nil {
