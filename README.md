@@ -103,6 +103,8 @@ Send `/status` for the whole queue:
 | `/status` | Shows what is downloading, waiting and failed (counts cover this run of the bot) |
 | `/retry` | Retries every failed file |
 | `/retry` as a reply | Retries that file, and its whole album if it has one |
+| `/cancel` | Cancels all unfinished downloads, including queued files |
+| `/cancel` as a reply | Cancels only the replied-to file or its bot status message |
 
 ## Prerequisites
 

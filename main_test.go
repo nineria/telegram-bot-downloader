@@ -1,12 +1,157 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/inngest/inngestgo"
 )
+
+type cancelClient struct {
+	inngestgo.Client
+	statuses []int
+	all      int
+}
+
+func (c *cancelClient) Send(ctx context.Context, value any) (string, error) {
+	e := value.(inngestgo.Event)
+	if e.Name == cancelAllEvent {
+		c.all++
+		return "ok", nil
+	}
+	if e.Name != cancelEvent {
+		return "", errors.New("wrong event name")
+	}
+	c.statuses = append(c.statuses, e.Data["status"].(int))
+	return "ok", nil
+}
+
+func TestCancelTasks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true,"result":{"message_id":500}}`))
+	}))
+	defer srv.Close()
+	oldURL, oldToken, oldClient := apiURL, token, client
+	apiURL, token = srv.URL, "test"
+	fake := &cancelClient{}
+	client = fake
+	defer func() { apiURL, token, client = oldURL, oldToken, oldClient }()
+	mu.Lock()
+	tasks = map[int]queuedJob{
+		1: {M: &message{MessageID: 1}, A: &media{FileName: "one"}, Status: 101},
+		2: {M: &message{MessageID: 2}, A: &media{FileName: "two"}, Status: 102},
+	}
+	waiting = map[int]string{1: "one", 2: "two"}
+	queued = map[int]queuedJob{}
+	failed, origin, done = map[int]job{}, map[int]*message{}, map[string]string{}
+	cancelled, cancelCalls, finalizing = map[int]bool{}, map[int]context.CancelFunc{}, map[int]bool{}
+	cancelAllAt = 0
+	mu.Unlock()
+	cancelTasks(1, &message{MessageID: 101})
+	if len(fake.statuses) != 1 || fake.statuses[0] != 101 || !cancelled[101] || len(tasks) != 1 {
+		t.Fatalf("reply cancellation: events=%v tasks=%v", fake.statuses, tasks)
+	}
+	cancelTasks(1, nil)
+	if fake.all != 1 || len(fake.statuses) != 2 || fake.statuses[1] != 102 || len(tasks) != 0 || len(waiting) != 0 || cancelAllAt == 0 {
+		t.Fatalf("all cancellation: events=%v tasks=%v waiting=%v", fake.statuses, tasks, waiting)
+	}
+}
+
+func TestAPIContextCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	oldURL, oldToken := apiURL, token
+	apiURL, token = srv.URL, "test"
+	defer func() { apiURL, token = oldURL, oldToken }()
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- apiContext(ctx, "getFile", url.Values{"file_id": {"test"}}, nil) }()
+	<-started
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("getFile error = %v, want context.Canceled", err)
+	}
+}
+
+func TestUnfinishedTasksSurviveRestart(t *testing.T) {
+	t.Chdir(t.TempDir())
+	m := &message{MessageID: 42}
+	a := &media{FileName: "video.mp4"}
+	mu.Lock()
+	failed, origin, done = map[int]job{}, map[int]*message{}, map[string]string{}
+	tasks = map[int]queuedJob{42: {M: m, A: a, Status: 99, Since: time.Now()}}
+	cancelled = map[int]bool{17: true}
+	cancelAllAt = 12345
+	persist()
+	tasks, cancelled, cancelAllAt = map[int]queuedJob{}, map[int]bool{}, 0
+	waiting, queued = map[int]string{}, map[int]queuedJob{}
+	loadState()
+	got := tasks[42]
+	wasCancelled := cancelled[17]
+	mu.Unlock()
+	if got.Status != 99 || got.A.FileName != "video.mp4" || !wasCancelled || cancelAllAt != 12345 {
+		t.Fatalf("restored task = %+v, cancelled = %v", got, wasCancelled)
+	}
+}
+
+func TestCancelAllCutoff(t *testing.T) {
+	mu.Lock()
+	cancelled = map[int]bool{}
+	cancelAllAt = 100
+	old := isCancelled(fileEvent{Status: 1, TS: 99})
+	newJob := isCancelled(fileEvent{Status: 2, TS: 101})
+	mu.Unlock()
+	if !old || newJob {
+		t.Fatalf("cutoff: old=%v new=%v", old, newJob)
+	}
+}
+
+func TestCancelAllEventStopsExistingTasks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+	oldURL, oldToken := apiURL, token
+	apiURL, token = srv.URL, "test"
+	defer func() { apiURL, token = oldURL, oldToken }()
+	cutoff := time.Now().UnixMilli()
+	stopped := false
+	mu.Lock()
+	tasks = map[int]queuedJob{
+		1: {M: &message{MessageID: 1}, A: &media{FileName: "old"}, Status: 101, Since: time.UnixMilli(cutoff - 1000)},
+		2: {M: &message{MessageID: 2}, A: &media{FileName: "new"}, Status: 102, Since: time.UnixMilli(cutoff + 1000)},
+	}
+	waiting = map[int]string{1: "old", 2: "new"}
+	queued, cancelled, finalizing = map[int]queuedJob{}, map[int]bool{}, map[int]bool{}
+	cancelCalls = map[int]context.CancelFunc{101: func() { stopped = true }}
+	mu.Unlock()
+	in := inngestgo.Input[struct{}]{}
+	in.Event.Timestamp = cutoff
+	if _, err := onCancelAll(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped || !cancelled[101] || cancelled[102] || len(tasks) != 1 || cancelAllAt != cutoff {
+		t.Fatalf("cancel event: stopped=%v cancelled=%v tasks=%v cutoff=%d", stopped, cancelled, tasks, cancelAllAt)
+	}
+}
 
 func TestMove(t *testing.T) {
 	d := t.TempDir()
@@ -95,7 +240,7 @@ func TestStuck(t *testing.T) {
 		t.Fatalf("a download is running, want no stuck files, got %d", len(s))
 	}
 	downloading = map[int]string{}
-	if s := stuck(now); len(s) != 1 || s[0].m != old {
+	if s := stuck(now); len(s) != 1 || s[0].M != old {
 		t.Fatalf("want only the old file stuck, got %+v", s)
 	}
 	if _, ok := failed[1]; !ok || origin[101] != old {
