@@ -6,7 +6,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nineria/telegram-bot-downloader/actions/workflows/ci.yml"><img src="https://github.com/nineria/telegram-bot-downloader/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"/></a>
   <a href="https://github.com/nineria/telegram-bot-downloader/releases"><img src="https://img.shields.io/github/v/release/nineria/telegram-bot-downloader" alt="Release"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/nineria/telegram-bot-downloader" alt="License: MIT"/></a>
   <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/nineria/telegram-bot-downloader" alt="Go version"/></a>
@@ -186,7 +185,7 @@ Telegram  <->  macdrop  --event-->  Inngest (queue, retries)  --run-->  macdrop
 <details>
 <summary>Platform notes</summary>
 
-- **macOS, Windows, Linux:** the Go code builds and its tests run on all three; CI covers each.
+- **macOS, Windows, Linux:** the Go code builds and its tests run on all three.
 - **Linux without Compose:** the Bot API container writes files as its own user, so the bot must be allowed to read and move them from `LOCAL_API_ROOT` (for example run the bot as root or add its user to the right group). This is untested. The Compose setup runs the bot as root and avoids it.
 - **Progress:** parallel downloads share one percentage, because the Bot API server's temp files cannot be matched to a single file.
 
@@ -211,7 +210,7 @@ Telegram  <->  macdrop  --event-->  Inngest (queue, retries)  --run-->  macdrop
 
 ## Contributing
 
-Open pull requests against `develop`; CI runs `gofmt`, `go vet`, `go build` and `go test` on Linux, macOS and Windows. A passing PR with no conflict merges itself. See [CONTRIBUTING.md](CONTRIBUTING.md). Releases are cut by tagging `main` with a version such as `v0.2.0`.
+Open pull requests against `develop`; run `gofmt`, `go vet`, `go build` and `go test` locally first. See [CONTRIBUTING.md](CONTRIBUTING.md). Releases are cut by tagging `main` with a version such as `v0.2.0`.
 
 ## License
 
