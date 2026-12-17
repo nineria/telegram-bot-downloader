@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="120" alt="macdrop logo"/>
+</p>
+
 <h1 align="center">macdrop</h1>
 
 <p align="center">
