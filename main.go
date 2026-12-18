@@ -952,11 +952,11 @@ func main() {
 			mu.Unlock()
 			for _, q := range s {
 				log.Printf("STUCK msg=%d queued for over %s", q.M.MessageID, stuckAfter)
-				edit(q.M.Chat.ID, q.Status, fmt.Sprintf("⚠️ %s\n%s · still queued after %s and nothing is downloading: the queue looks stuck.\n\n↩️ Reply /retry to this message to queue it again. If it stays stuck, restart Inngest (docker compose restart inngest macdrop).",
+				edit(q.M.Chat.ID, q.Status, fmt.Sprintf("⚠️ %s\n%s · still queued after %s and nothing is downloading: the queue looks stuck.\n\n↩️ Reply /retry to this message to queue it again, or /cancel to drop it. If it stays stuck, restart Inngest (docker compose restart inngest macdrop).",
 					fileName(q.A), human(q.A.FileSize), dur(stuckAfter)))
 			}
 			if len(s) > 0 { // an edit doesn't notify the phone; a new message does
-				reply(s[0].M.Chat.ID, fmt.Sprintf("⚠️ %d file(s) stuck in the download queue for over %s. Reply /retry to retry them.", len(s), dur(stuckAfter)))
+				reply(s[0].M.Chat.ID, fmt.Sprintf("⚠️ %d file(s) stuck in the download queue for over %s. Reply /retry to retry them, or /cancel to drop the queue.", len(s), dur(stuckAfter)))
 			}
 		}
 	}()
