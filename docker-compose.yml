@@ -21,11 +21,17 @@ services:
       - "127.0.0.1:${INNGEST_PORT:-8288}:8288" # dashboard, local only
     volumes:
       - inngest:/.inngest
+    healthcheck: # no curl in the image; a TCP connect to the API port is enough
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8288"]
+      interval: 2s
+      retries: 30
 
   macdrop:
     build: .
     restart: unless-stopped
-    depends_on: [tgapi, inngest]
+    depends_on:
+      tgapi: {condition: service_started}
+      inngest: {condition: service_healthy} # else macdrop starts first and fails to connect
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
       TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:?set TELEGRAM_OWNER_ID in .env}
