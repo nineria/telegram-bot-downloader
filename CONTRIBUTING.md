@@ -4,7 +4,7 @@ Thanks for helping. Small, focused pull requests are easiest to review.
 
 ## Workflow
 - Branch off `develop` and open the PR against `develop`.
-- CI runs `gofmt`, `go vet`, `go build` and `go test` on Linux, macOS and Windows. Run them locally first:
+- There is no CI. Run `gofmt`, `go vet`, `go build` and `go test` locally first:
   ```sh
   gofmt -l .   # must print nothing
   go vet ./... && go test ./...
