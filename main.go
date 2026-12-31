@@ -96,7 +96,7 @@ var (
 	mu     sync.Mutex
 	failed = map[int]job{}       // by message_id
 	done   = map[string]string{} // file_unique_id -> saved path, so a re-forwarded file is skipped
-	origin = map[int]*message{}  // bot status message_id -> the file's message
+	origin = map[int]*message{}  // status message_id -> its file, for messages sent before batches existed
 	// shortcut: progress is read from the local server's temp dir, so parallel downloads share one percentage.
 	active   int
 	baseline int64
@@ -107,11 +107,17 @@ var (
 	doneCount   int
 	queued      = map[int]queuedJob{} // by message_id, for the stuck-queue warning
 	tasks       = map[int]queuedJob{} // all unfinished jobs, including those restored after a restart
-	cancelled   = map[int]bool{}      // status message IDs of cancelled runs
+	cancelled   = map[string]bool{}   // jobKeys of cancelled runs
 	cancelAllAt int64                 // events received before this timestamp must not run
-	cancelCalls = map[int]context.CancelFunc{}
-	finalizing  = map[int]bool{}
+	cancelCalls = map[string]context.CancelFunc{}
+	finalizing  = map[string]bool{}
+	batches     = map[int]*batch{} // by status message_id
 )
+
+// jobKey identifies one queued file: files forwarded together share a status message.
+func jobKey(status, msg int) string { return fmt.Sprintf("%d/%d", status, msg) }
+
+func (e fileEvent) key() string { return jobKey(e.Status, e.M.MessageID) }
 
 type queuedJob struct {
 	M      *message
@@ -119,6 +125,8 @@ type queuedJob struct {
 	Status int
 	Since  time.Time
 }
+
+func (q queuedJob) key() string { return jobKey(q.Status, q.M.MessageID) }
 
 // stuck moves the files queued longer than stuckAfter while nothing downloads to the failed list
 // (so /retry works on them) and returns them, each once. The caller holds mu.
@@ -133,7 +141,7 @@ func stuck(now time.Time) []queuedJob {
 			delete(queued, id)
 			delete(waiting, id)
 			failed[id] = job{q.M, q.A}
-			origin[q.Status] = q.M
+			mark(q.M, q.A, q.Status, stFailed, fmt.Sprintf("still queued after %s and nothing is downloading: the queue looks stuck. Reply /cancel to drop it. If it stays stuck, restart Inngest (docker compose restart inngest macdrop).", dur(stuckAfter)))
 		}
 	}
 	if len(out) > 0 {
@@ -151,9 +159,10 @@ func persist() {
 		Origin      map[int]*message
 		Done        map[string]string
 		Tasks       map[int]queuedJob
-		Cancelled   map[int]bool
+		Cancelled   map[string]bool
 		CancelAllAt int64
-	}{failed, origin, done, tasks, cancelled, cancelAllAt})
+		Batches     map[int]*batch
+	}{failed, origin, done, tasks, cancelled, cancelAllAt, batches})
 	os.WriteFile(stateFile, b, 0o600)
 }
 
@@ -167,8 +176,9 @@ func loadState() (pending map[int]pendingTask) {
 		Origin      map[int]*message
 		Done        map[string]string
 		Tasks       map[int]queuedJob
-		Cancelled   map[int]bool
+		Cancelled   map[string]bool
 		CancelAllAt int64
+		Batches     map[int]*batch
 		Pending     map[int]pendingTask
 	}
 	if json.Unmarshal(b, &st) == nil {
@@ -191,6 +201,9 @@ func loadState() (pending map[int]pendingTask) {
 		if st.Cancelled != nil {
 			cancelled = st.Cancelled
 		}
+		if st.Batches != nil {
+			batches = st.Batches
+		}
 		cancelAllAt = st.CancelAllAt
 	}
 	return st.Pending
@@ -203,7 +216,7 @@ var (
 
 // The caller holds mu.
 func isCancelled(e fileEvent) bool {
-	return cancelled[e.Status] || (cancelAllAt != 0 && e.TS <= cancelAllAt)
+	return cancelled[e.key()] || (cancelAllAt != 0 && e.TS <= cancelAllAt)
 }
 
 // lastPong is when the worker last handled a health-check event (unix nanos).
@@ -220,17 +233,16 @@ func onCancelAll(ctx context.Context, in inngestgo.Input[struct{}]) (any, error)
 		cutoff = time.Now().UnixMilli()
 	}
 	mu.Lock()
-	var stopped []queuedJob
 	if cutoff > cancelAllAt {
 		cancelAllAt = cutoff
 	}
 	for id, q := range tasks {
-		if !finalizing[q.Status] && q.Since.UnixMilli() <= cutoff {
-			stopped = append(stopped, q)
-			if call := cancelCalls[q.Status]; call != nil {
+		if !finalizing[q.key()] && q.Since.UnixMilli() <= cutoff {
+			if call := cancelCalls[q.key()]; call != nil {
 				call()
 			}
-			cancelled[q.Status] = true
+			cancelled[q.key()] = true
+			mark(q.M, q.A, q.Status, stCancelled, "")
 			delete(tasks, id)
 			delete(waiting, id)
 			delete(queued, id)
@@ -238,9 +250,6 @@ func onCancelAll(ctx context.Context, in inngestgo.Input[struct{}]) (any, error)
 	}
 	persist()
 	mu.Unlock()
-	for _, q := range stopped {
-		edit(q.M.Chat.ID, q.Status, fmt.Sprintf("🚫 %s\nCancelled", fileName(q.A)))
-	}
 	log.Printf("cancel all event applied at %d", cutoff)
 	return nil, nil
 }
@@ -294,8 +303,8 @@ func reply(chat int64, text string) int {
 	return sent.MessageID
 }
 
-func edit(chat int64, id int, text string) {
-	api("editMessageText", url.Values{"chat_id": {strconv.FormatInt(chat, 10)}, "message_id": {strconv.Itoa(id)}, "text": {text}}, nil)
+func edit(chat int64, id int, text string) error {
+	return api("editMessageText", url.Values{"chat_id": {strconv.FormatInt(chat, 10)}, "message_id": {strconv.Itoa(id)}, "text": {text}}, nil)
 }
 
 // statusText summarises the queue for the /status command.
@@ -402,33 +411,34 @@ func alreadyHave(a *media) (string, bool) {
 	return p, err == nil
 }
 
-// enqueue posts the "queued" message and hands the file to Inngest. id is the event ID, which
+// enqueue adds the file to a status message and hands it to Inngest. id is the event ID, which
 // Inngest uses to drop duplicates; a retry passes a fresh one.
 func enqueue(m *message, a *media, id string) {
 	if p, ok := alreadyHave(a); ok {
-		reply(m.Chat.ID, "⏭ Already downloaded, skipped:\n"+p+"\n(delete that file to download it again)")
+		addToBatch(m, a, stSkipped, p)
 		return
 	}
-	status := reply(m.Chat.ID, fmt.Sprintf("⏳ %s\n%s · queued", fileName(a), human(a.FileSize)))
+	status := addToBatch(m, a, stQueued, "")
+	// Recorded before sending: a small file can finish before send returns.
+	mu.Lock()
+	q := queuedJob{m, a, status, time.Now()}
+	tasks[m.MessageID] = q
+	waiting[m.MessageID] = fileName(a)
+	queued[m.MessageID] = q
+	persist()
+	mu.Unlock()
 	if err := send(m, a, status, id); err != nil {
 		log.Printf("queue FAILED msg=%d: %v", m.MessageID, err)
-		edit(m.Chat.ID, status, fmt.Sprintf("❌ %s\nCould not queue it: %v\n\n↩️ Reply /retry to this message to try again.", fileName(a), err))
 		mu.Lock()
+		delete(tasks, m.MessageID)
+		delete(waiting, m.MessageID)
+		delete(queued, m.MessageID)
 		failed[m.MessageID] = job{m, a}
-		origin[status] = m
+		mark(m, a, status, stFailed, "could not queue it: "+err.Error())
 		persist()
 		mu.Unlock()
 		return
 	}
-	mu.Lock()
-	q := queuedJob{m, a, status, time.Now()}
-	tasks[m.MessageID] = q
-	if _, running := downloading[m.MessageID]; !running {
-		waiting[m.MessageID] = fileName(a)
-		queued[m.MessageID] = q
-	}
-	persist()
-	mu.Unlock()
 	log.Printf("queued msg=%d name=%q size=%d", m.MessageID, a.FileName, a.FileSize)
 }
 
@@ -454,7 +464,7 @@ func fetch(e fileEvent) (string, error) {
 		return "", inngesterrors.NoRetryError(errCancelled)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	cancelCalls[e.Status] = cancel
+	cancelCalls[e.key()] = cancel
 	if _, ok := tasks[m.MessageID]; !ok {
 		tasks[m.MessageID] = queuedJob{m, a, e.Status, started}
 		persist()
@@ -467,13 +477,14 @@ func fetch(e fileEvent) (string, error) {
 	delete(waiting, m.MessageID)
 	delete(queued, m.MessageID)
 	downloading[m.MessageID] = fileName(a)
+	mark(m, a, e.Status, stDownloading, "")
 	mu.Unlock()
 	done := make(chan struct{})
 	defer func() {
 		cancel()
 		close(done)
 		mu.Lock()
-		delete(cancelCalls, e.Status)
+		delete(cancelCalls, e.key())
 		active--
 		expected -= a.FileSize
 		delete(downloading, m.MessageID)
@@ -514,8 +525,13 @@ func fetch(e fileEvent) (string, error) {
 			if n > 1 {
 				scope = fmt.Sprintf(" (%d files together)", n)
 			}
-			edit(m.Chat.ID, e.Status, fmt.Sprintf("⬇️ %s\n%s %d%%\n📦 %s / %s%s\n🚀 %.1f MB/s  ⏳ ETA %s  ⏱ %s",
-				fileName(a), bar(p), p, human(got), human(total), scope, speed/(1<<20), eta, dur(el)))
+			mu.Lock()
+			if b := batches[e.Status]; b != nil {
+				b.progress = fmt.Sprintf("%s %d%%\n📦 %s / %s%s\n🚀 %.1f MB/s  ⏳ ETA %s  ⏱ %s",
+					bar(p), p, human(got), human(total), scope, speed/(1<<20), eta, dur(el))
+				b.Dirty = true
+			}
+			mu.Unlock()
 		}
 	}()
 
@@ -593,7 +609,7 @@ func finish(e fileEvent, src string) (string, error) {
 	mu.Lock()
 	wasCancelled := isCancelled(e)
 	if !wasCancelled {
-		finalizing[e.Status] = true
+		finalizing[e.key()] = true
 	}
 	mu.Unlock()
 	if wasCancelled {
@@ -601,7 +617,7 @@ func finish(e fileEvent, src string) (string, error) {
 	}
 	defer func() {
 		mu.Lock()
-		delete(finalizing, e.Status)
+		delete(finalizing, e.key())
 		mu.Unlock()
 	}()
 	name := safeName(filepath.Base(fileName(a)))
@@ -620,8 +636,8 @@ func finish(e fileEvent, src string) (string, error) {
 			return "", err
 		}
 	}
-	edit(m.Chat.ID, e.Status, fmt.Sprintf("✅ %s\n🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%%\n📦 %s\n📁 %s", fileName(a), human(a.FileSize), path))
 	mu.Lock()
+	mark(m, a, e.Status, stDone, path)
 	delete(tasks, m.MessageID)
 	delete(waiting, m.MessageID)
 	delete(queued, m.MessageID)
@@ -644,12 +660,6 @@ func downloadFile(ctx context.Context, in inngestgo.Input[fileEvent]) (any, erro
 	mu.Unlock()
 	if wasCancelled {
 		return nil, inngesterrors.NoRetryError(errCancelled)
-	}
-	if _, err := step.Run(ctx, "start", func(ctx context.Context) (bool, error) {
-		edit(e.M.Chat.ID, e.Status, fmt.Sprintf("⬇️ %s\n%s · starting…", fileName(e.A), human(e.A.FileSize)))
-		return true, nil
-	}); err != nil {
-		return nil, err
 	}
 	src, err := step.Run(ctx, "download", func(ctx context.Context) (string, error) { return fetch(e) })
 	if err != nil {
@@ -678,14 +688,12 @@ func onFailure(ctx context.Context, in inngestgo.Input[struct {
 			return true, nil
 		}
 		log.Printf("download FAILED msg=%d: %s", e.M.MessageID, in.Event.Data.Error.Message)
-		edit(e.M.Chat.ID, e.Status, fmt.Sprintf("❌ %s\n%s\nReason: %s\n\n↩️ Reply /retry to this message to retry it (and its whole album).\n/retry alone retries every failed file.",
-			fileName(e.A), human(e.A.FileSize), in.Event.Data.Error.Message))
 		mu.Lock()
+		mark(e.M, e.A, e.Status, stFailed, in.Event.Data.Error.Message)
 		delete(tasks, e.M.MessageID)
 		delete(waiting, e.M.MessageID)
 		delete(queued, e.M.MessageID)
 		failed[e.M.MessageID] = job{e.M, e.A}
-		origin[e.Status] = e.M // lets a reply to this status message find its file
 		persist()
 		mu.Unlock()
 		return true, nil
@@ -693,12 +701,16 @@ func onFailure(ctx context.Context, in inngestgo.Input[struct {
 }
 
 // retryFailed re-queues failed files: all of them, or only those matching target (the file the
-// user replied /retry to; its whole album if it has one).
+// user replied /retry to, with its whole album if it has one, or every file of a status message).
 func retryFailed(chat int64, target *message) {
 	mu.Lock()
 	jobs := map[int]job{}
+	var b *batch
+	if target != nil {
+		b = batches[target.MessageID]
+	}
 	for id, j := range failed {
-		if target == nil || id == target.MessageID || (target.GroupID != "" && j.M.GroupID == target.GroupID) {
+		if target == nil || b.file(id) != nil || id == target.MessageID || (target.GroupID != "" && j.M.GroupID == target.GroupID) {
 			jobs[id] = j
 			delete(failed, id)
 		}
@@ -728,7 +740,7 @@ func retryFailed(chat int64, target *message) {
 	}
 }
 
-// cancelTasks cancels every unfinished job, or just the file replied to.
+// cancelTasks cancels every unfinished job, or just the file (or the status message's files) replied to.
 // The Inngest event stops queued runs and future steps; cancelCalls stops a getFile already in flight.
 func cancelTasks(chat int64, target *message) {
 	var scopeCutoff int64
@@ -750,7 +762,7 @@ func cancelTasks(chat int64, target *message) {
 	mu.Lock()
 	selected := make([]queuedJob, 0, len(tasks))
 	for id, q := range tasks {
-		if !finalizing[q.Status] && (target != nil || q.Since.UnixMilli() <= scopeCutoff) &&
+		if !finalizing[q.key()] && (target != nil || q.Since.UnixMilli() <= scopeCutoff) &&
 			(target == nil || target.MessageID == id || target.MessageID == q.Status) {
 			selected = append(selected, q)
 		}
@@ -769,13 +781,13 @@ func cancelTasks(chat int64, target *message) {
 	for _, q := range selected {
 		mu.Lock()
 		current, exists := tasks[q.M.MessageID]
-		canCancel := exists && current.Status == q.Status && !finalizing[q.Status]
+		canCancel := exists && current.Status == q.Status && !finalizing[q.key()]
 		mu.Unlock()
 		if !canCancel {
 			continue
 		}
 		ctx, stop := context.WithTimeout(context.Background(), 15*time.Second)
-		_, err := client.Send(ctx, inngestgo.Event{Name: cancelEvent, Data: map[string]any{"status": q.Status}})
+		_, err := client.Send(ctx, inngestgo.Event{Name: cancelEvent, Data: map[string]any{"status": q.Status, "msg": q.M.MessageID}})
 		stop()
 		if err != nil {
 			log.Printf("cancel FAILED msg=%d: %v", q.M.MessageID, err)
@@ -784,21 +796,21 @@ func cancelTasks(chat int64, target *message) {
 		}
 		mu.Lock()
 		current, exists = tasks[q.M.MessageID]
-		if !exists || current.Status != q.Status || finalizing[q.Status] {
+		if !exists || current.Status != q.Status || finalizing[q.key()] {
 			mu.Unlock()
 			continue
 		}
-		cancelled[q.Status] = true
+		cancelled[q.key()] = true
 		delete(tasks, q.M.MessageID)
 		delete(waiting, q.M.MessageID)
 		delete(queued, q.M.MessageID)
 		delete(failed, q.M.MessageID)
-		if call := cancelCalls[q.Status]; call != nil {
+		if call := cancelCalls[q.key()]; call != nil {
 			call()
 		}
+		mark(q.M, q.A, q.Status, stCancelled, "")
 		persist()
 		mu.Unlock()
-		edit(q.M.Chat.ID, q.Status, fmt.Sprintf("🚫 %s\nCancelled", fileName(q.A)))
 		stopped++
 	}
 	if target == nil {
@@ -877,7 +889,7 @@ func main() {
 		Concurrency: &inngestgo.ConfigConcurrency{Fn: []inngestgo.ConfigFnConcurrency{{Limit: parallel}}},
 		Retries:     inngestgo.IntPtr(maxRetries),
 		Cancel: []inngestgo.ConfigCancel{
-			{Event: cancelEvent, If: inngestgo.StrPtr("event.data.status == async.data.status")},
+			{Event: cancelEvent, If: inngestgo.StrPtr("event.data.status == async.data.status && event.data.m.message_id == async.data.msg")},
 			{Event: cancelAllEvent},
 		},
 	}, inngestgo.EventTrigger(eventName, nil), downloadFile); err != nil {
@@ -952,12 +964,15 @@ func main() {
 			mu.Unlock()
 			for _, q := range s {
 				log.Printf("STUCK msg=%d queued for over %s", q.M.MessageID, stuckAfter)
-				edit(q.M.Chat.ID, q.Status, fmt.Sprintf("⚠️ %s\n%s · still queued after %s and nothing is downloading: the queue looks stuck.\n\n↩️ Reply /retry to this message to queue it again, or /cancel to drop it. If it stays stuck, restart Inngest (docker compose restart inngest macdrop).",
-					fileName(q.A), human(q.A.FileSize), dur(stuckAfter)))
 			}
 			if len(s) > 0 { // an edit doesn't notify the phone; a new message does
 				reply(s[0].M.Chat.ID, fmt.Sprintf("⚠️ %d file(s) stuck in the download queue for over %s. Reply /retry to retry them, or /cancel to drop the queue.", len(s), dur(stuckAfter)))
 			}
+		}
+	}()
+	go func() {
+		for range time.Tick(flushEvery) {
+			flushBatches()
 		}
 	}()
 	go func() { // let in-flight steps hand over cleanly so Inngest retries them right away

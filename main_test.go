@@ -54,11 +54,11 @@ func TestCancelTasks(t *testing.T) {
 	waiting = map[int]string{1: "one", 2: "two"}
 	queued = map[int]queuedJob{}
 	failed, origin, done = map[int]job{}, map[int]*message{}, map[string]string{}
-	cancelled, cancelCalls, finalizing = map[int]bool{}, map[int]context.CancelFunc{}, map[int]bool{}
+	cancelled, cancelCalls, finalizing = map[string]bool{}, map[string]context.CancelFunc{}, map[string]bool{}
 	cancelAllAt = 0
 	mu.Unlock()
 	cancelTasks(1, &message{MessageID: 101})
-	if len(fake.statuses) != 1 || fake.statuses[0] != 101 || !cancelled[101] || len(tasks) != 1 {
+	if len(fake.statuses) != 1 || fake.statuses[0] != 101 || !cancelled["101/1"] || len(tasks) != 1 {
 		t.Fatalf("reply cancellation: events=%v tasks=%v", fake.statuses, tasks)
 	}
 	cancelTasks(1, nil)
@@ -96,14 +96,14 @@ func TestUnfinishedTasksSurviveRestart(t *testing.T) {
 	mu.Lock()
 	failed, origin, done = map[int]job{}, map[int]*message{}, map[string]string{}
 	tasks = map[int]queuedJob{42: {M: m, A: a, Status: 99, Since: time.Now()}}
-	cancelled = map[int]bool{17: true}
+	cancelled = map[string]bool{"17/3": true}
 	cancelAllAt = 12345
 	persist()
-	tasks, cancelled, cancelAllAt = map[int]queuedJob{}, map[int]bool{}, 0
+	tasks, cancelled, cancelAllAt = map[int]queuedJob{}, map[string]bool{}, 0
 	waiting, queued = map[int]string{}, map[int]queuedJob{}
 	loadState()
 	got := tasks[42]
-	wasCancelled := cancelled[17]
+	wasCancelled := cancelled["17/3"]
 	mu.Unlock()
 	if got.Status != 99 || got.A.FileName != "video.mp4" || !wasCancelled || cancelAllAt != 12345 {
 		t.Fatalf("restored task = %+v, cancelled = %v", got, wasCancelled)
@@ -112,10 +112,10 @@ func TestUnfinishedTasksSurviveRestart(t *testing.T) {
 
 func TestCancelAllCutoff(t *testing.T) {
 	mu.Lock()
-	cancelled = map[int]bool{}
+	cancelled = map[string]bool{}
 	cancelAllAt = 100
-	old := isCancelled(fileEvent{Status: 1, TS: 99})
-	newJob := isCancelled(fileEvent{Status: 2, TS: 101})
+	old := isCancelled(fileEvent{M: &message{}, Status: 1, TS: 99})
+	newJob := isCancelled(fileEvent{M: &message{}, Status: 2, TS: 101})
 	mu.Unlock()
 	if !old || newJob {
 		t.Fatalf("cutoff: old=%v new=%v", old, newJob)
@@ -140,15 +140,15 @@ func TestCancelAllEventStopsExistingTasks(t *testing.T) {
 		2: {M: &message{MessageID: 2}, A: &media{FileName: "new"}, Status: 102, Since: time.UnixMilli(cutoff + 1000)},
 	}
 	waiting = map[int]string{1: "old", 2: "new"}
-	queued, cancelled, finalizing = map[int]queuedJob{}, map[int]bool{}, map[int]bool{}
-	cancelCalls = map[int]context.CancelFunc{101: func() { stopped = true }}
+	queued, cancelled, finalizing = map[int]queuedJob{}, map[string]bool{}, map[string]bool{}
+	cancelCalls = map[string]context.CancelFunc{"101/1": func() { stopped = true }}
 	mu.Unlock()
 	in := inngestgo.Input[struct{}]{}
 	in.Event.Timestamp = cutoff
 	if _, err := onCancelAll(context.Background(), in); err != nil {
 		t.Fatal(err)
 	}
-	if !stopped || !cancelled[101] || cancelled[102] || len(tasks) != 1 || cancelAllAt != cutoff {
+	if !stopped || !cancelled["101/1"] || cancelled["102/2"] || len(tasks) != 1 || cancelAllAt != cutoff {
 		t.Fatalf("cancel event: stopped=%v cancelled=%v tasks=%v cutoff=%d", stopped, cancelled, tasks, cancelAllAt)
 	}
 }
@@ -243,7 +243,7 @@ func TestStuck(t *testing.T) {
 	if s := stuck(now); len(s) != 1 || s[0].M != old {
 		t.Fatalf("want only the old file stuck, got %+v", s)
 	}
-	if _, ok := failed[1]; !ok || origin[101] != old {
+	if _, ok := failed[1]; !ok || batches[101].file(1).State != stFailed {
 		t.Error("stuck file should be on the failed list with its status message, for /retry")
 	}
 	if _, ok := waiting[1]; ok {

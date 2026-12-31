@@ -25,7 +25,7 @@ Send photos, videos, documents and audio to your own bot from any device, and ma
 
 - **Large files.** Up to 2 GB per file, not 20 MB.
 - **A real queue.** Downloads run 2 at a time by default, retry on network errors, resume partial files and survive restarts.
-- **Live progress.** Every file gets a status message with percent, speed and ETA, edited in place.
+- **Live progress.** Files forwarded together share one status message with counts, percent, speed and ETA, edited in place.
 - **Only yours.** The bot answers one Telegram user and ignores everyone else.
 
 > [!NOTE]
@@ -46,7 +46,7 @@ Then forward any file to your bot. Files are saved to `./downloads` (set `DOWNLO
 
 ## See it in action
 
-Each file you forward gets one message that the bot keeps editing:
+A file you forward gets one message that the bot keeps editing:
 
 ```text
 queued
@@ -64,6 +64,24 @@ done
   🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%
   📦 59.5 MB
   📁 /Users/you/Downloads/telegram/208_1752664677449.mp4
+```
+
+Files forwarded together (each within 10 seconds of the previous one) share one message:
+
+```text
+📥 12 files · 340.0 MB
+
+✅ 5 done
+⬇️ 2 downloading
+⏳ 5 queued
+
+⬇️ a.mp4 · 28.0 MB
+⬇️ b.mp4 · 31.5 MB
+🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ 33%
+📦 19.6 MB / 59.5 MB (2 files together)
+🚀 13.1 MB/s  ⏳ ETA 3s  ⏱ 2s
+
+📁 /Users/you/Downloads/telegram
 ```
 
 Send `/status` for the whole queue:
@@ -85,7 +103,7 @@ Send `/status` for the whole queue:
 |---|---|
 | **Large files** | A local Bot API server lifts Telegram's 20 MB bot limit, up to 2 GB per file |
 | **Queue and retries** | [Inngest](https://www.inngest.com) holds the queue; each file retries up to 8 times and resumes the partial download |
-| **Albums** | Every file in a forwarded album is queued; reply `/retry` to one failed file to retry its whole album |
+| **Albums** | Every file in a forwarded album is queued; reply `/retry` to one failed file to retry its whole album, or to the status message to retry all its failed files |
 | **Duplicates** | A file you already downloaded is skipped with a note, until you delete the saved copy |
 | **Photos** | Saved with the right extension (`.jpg`) even though Telegram sends them without a name |
 | **Self-healing** | Exits for a restart if the Inngest connection drops or Inngest stops running its functions |
@@ -105,9 +123,9 @@ Send `/status` for the whole queue:
 |---|---|
 | `/status` | Shows what is downloading, waiting and failed (counts cover this run of the bot) |
 | `/retry` | Retries every failed file |
-| `/retry` as a reply | Retries that file, and its whole album if it has one |
+| `/retry` as a reply | On a file: retries it, and its whole album if it has one. On a status message: retries every failed file in it |
 | `/cancel` | Cancels all unfinished downloads, including queued files |
-| `/cancel` as a reply | Cancels only the replied-to file or its bot status message |
+| `/cancel` as a reply | On a file: cancels only that file. On a status message: cancels every unfinished file in it |
 
 ## Prerequisites
 
